@@ -13,15 +13,27 @@ extends EditorPlugin
 ##   Ctrl+Right   accept the next word (Option+Right on macOS)
 ##   Esc          dismiss
 ## The trigger shortcut (default Alt+Backslash) requests a suggestion manually.
+##
+## llama-server router mode (started without a model) is detected via
+## GET /props. Requests then name the configured model and use
+## ?autoload=false, so an unloaded model fails fast; the plugin loads it with
+## POST /models/load, shows progress, and retries once it is ready.
 
 const GhostOverlay := preload("res://addons/llama_complete/ghost_overlay.gd")
 const SettingsPanel := preload("res://addons/llama_complete/settings_panel.gd")
 
 ## Emitted when the request status changes; used by the settings panel.
 signal status_changed(state: Status, text: String)
+## Emitted when a server probe finishes. ok is false if the server is unreachable.
+signal probe_finished(ok: bool, error: String)
+## Emitted when router_mode or router_models changes.
+signal router_changed
+## Emitted when a router model load started by load_model() finishes.
+signal model_ready(model: String, ok: bool, message: String)
 
 const PREFIX := "llama_complete/"
 const OVERLAY_META := &"_llama_complete_overlay"
+const MODEL_LOAD_TIMEOUT_MS := 600000
 
 enum Backend { INFILL, OPENAI_COMPLETIONS }
 enum Accept { ALL, LINE, WORD }
@@ -37,7 +49,8 @@ const SETTINGS := [
 	["server/backend", Backend.INFILL, TYPE_INT, PROPERTY_HINT_ENUM, "llama.cpp /infill,OpenAI-compatible /v1/completions"],
 	["server/endpoint", "http://127.0.0.1:8012", TYPE_STRING, PROPERTY_HINT_PLACEHOLDER_TEXT, "http://127.0.0.1:8012"],
 	["server/api_key", "", TYPE_STRING, PROPERTY_HINT_PASSWORD, ""],
-	["server/model", "", TYPE_STRING, PROPERTY_HINT_PLACEHOLDER_TEXT, "optional"],
+	["server/model", "", TYPE_STRING, PROPERTY_HINT_PLACEHOLDER_TEXT, "required in router mode"],
+	["server/load_model_on_demand", true, TYPE_BOOL, PROPERTY_HINT_NONE, ""],
 	["server/timeout_s", 10.0, TYPE_FLOAT, PROPERTY_HINT_RANGE, "1,120,0.5,suffix:s"],
 	["server/fim_template", "<|fim_prefix|>{prefix}<|fim_suffix|>{suffix}<|fim_middle|>", TYPE_STRING, PROPERTY_HINT_MULTILINE_TEXT, ""],
 	["context/prefix_lines", 256, TYPE_INT, PROPERTY_HINT_RANGE, "0,8192,1"],
@@ -69,6 +82,18 @@ var _panel_button: Button
 var status_state := Status.IDLE
 var status_text := "Idle"
 
+## True when the endpoint is a llama-server in router mode.
+var router_mode := false
+## Models known to the router: [{id, status, failed, exit_code}].
+var router_models: Array = []
+var _probing := false
+var _probe_key := ""
+var _loading_model := ""
+var _load_started := 0
+var _load_seen_loading := false
+var _retry_after_load := false
+var _retry_manual := false
+
 # Suggestion state. The suggestion is anchored at the caret position it was
 # requested for; typing characters that match it just shortens it.
 var _suggestion := ""
@@ -90,6 +115,8 @@ func _enter_tree() -> void:
 	_panel.plugin = self
 	_panel_button = add_control_to_bottom_panel(_panel, "Llama Complete")
 	_set_status(Status.IDLE if _cfg["general/enabled"] else Status.OFF, "Idle" if _cfg["general/enabled"] else "Disabled")
+	_probe_key = _server_key()
+	probe_server.call_deferred()
 
 
 func _exit_tree() -> void:
@@ -153,6 +180,15 @@ func _load_settings() -> void:
 		_set_status(Status.OFF, "Disabled")
 	elif status_state == Status.OFF:
 		_set_status(Status.IDLE, "Idle")
+	# Re-detect router mode when the server changes.
+	if is_inside_tree() and _probe_key != "" and _server_key() != _probe_key:
+		_probe_key = _server_key()
+		_loading_model = ""
+		probe_server.call_deferred()
+
+
+func _server_key() -> String:
+	return server_base() + "|" + str(_cfg["server/api_key"])
 
 
 ## Settings metadata, for the panel: [key, default, type, hint, hint_string].
@@ -183,6 +219,170 @@ func request_headers() -> PackedStringArray:
 	if key != "":
 		headers.append("Authorization: Bearer " + key)
 	return headers
+
+
+# --- Server probing and router mode -------------------------------------------
+
+## Detects whether the endpoint is a llama-server router (GET /props reports
+## role "router") and, if so, fetches its model list. Emits probe_finished.
+func probe_server() -> void:
+	if _probing:
+		return
+	_probing = true
+	var base := server_base()
+	_fetch(HTTPClient.METHOD_GET, base + "/props", null, func(ok: bool, code: int, json: Variant, msg: String) -> void:
+		if not ok and (code == 0 or code == 401 or code == 403):
+			_probing = false
+			var err := "can't reach %s (%s)" % [base, msg] if code == 0 else "unauthorized (HTTP %d): check the API key" % code
+			probe_finished.emit(false, err)
+			return
+		# Servers without /props (vLLM, LM Studio...) are simply not routers.
+		var is_router: bool = ok and json is Dictionary and json.get("role", "") == "router"
+		router_mode = is_router
+		if not is_router:
+			router_models = []
+			_probing = false
+			router_changed.emit()
+			probe_finished.emit(true, "")
+			return
+		refresh_router_models(func() -> void:
+			_probing = false
+			probe_finished.emit(true, "")))
+
+
+## Refreshes router_models from GET /models, then calls done (if valid).
+func refresh_router_models(done := Callable()) -> void:
+	_fetch(HTTPClient.METHOD_GET, server_base() + "/models", null, func(ok: bool, _code: int, json: Variant, _msg: String) -> void:
+		if ok and json is Dictionary:
+			var models := []
+			for m in json.get("data", []):
+				if not (m is Dictionary and m.has("id")):
+					continue
+				var st: Variant = m.get("status", {})
+				var entry := {"id": str(m.id), "status": "", "failed": false, "exit_code": null}
+				if st is Dictionary:
+					entry.status = str(st.get("value", ""))
+					entry.failed = bool(st.get("failed", false))
+					entry.exit_code = st.get("exit_code", null)
+				models.append(entry)
+			router_models = models
+		router_changed.emit()
+		if done.is_valid():
+			done.call())
+
+
+## The router's entry for a model id, or an empty Dictionary.
+func router_model(id: String) -> Dictionary:
+	for m in router_models:
+		if m.id == id:
+			return m
+	return {}
+
+
+## True if a router model can serve requests right away (sleeping models wake on request).
+func router_model_ready(id: String) -> bool:
+	var m := router_model(id)
+	return not m.is_empty() and m.status in ["loaded", "sleeping"]
+
+
+func is_loading_model() -> bool:
+	return _loading_model != ""
+
+
+## Asks the router to load a model and polls until it is ready. Emits model_ready.
+func load_model(model: String) -> void:
+	if model == "" or _loading_model == model:
+		return
+	_loading_model = model
+	_load_started = Time.get_ticks_msec()
+	_load_seen_loading = false
+	_set_status(Status.BUSY, "Loading model %s…" % model)
+	_fetch(HTTPClient.METHOD_POST, server_base() + "/models/load", {"model": model}, func(ok: bool, _code: int, _json: Variant, msg: String) -> void:
+		if _loading_model != model:
+			return
+		if ok or msg.contains("already running"):
+			_poll_load()
+		else:
+			_finish_load(model, false, "could not load %s: %s" % [model, msg]))
+
+
+func _poll_load() -> void:
+	var model := _loading_model
+	if model == "" or not is_inside_tree():
+		return
+	refresh_router_models(func() -> void:
+		if _loading_model != model:
+			return
+		var m := router_model(model)
+		var elapsed := Time.get_ticks_msec() - _load_started
+		if m.is_empty():
+			_finish_load(model, false, "model '%s' is not on this router" % model)
+		elif m.status in ["loaded", "sleeping"]:
+			_finish_load(model, true, "")
+		elif m.status == "unloaded" and m.failed and (_load_seen_loading or elapsed > 5000):
+			_finish_load(model, false, "%s failed to load (exit code %s), see the llama-server log" % [model, str(m.exit_code)])
+		elif elapsed > MODEL_LOAD_TIMEOUT_MS:
+			_finish_load(model, false, "timed out loading %s" % model)
+		else:
+			if m.status in ["loading", "downloading"]:
+				_load_seen_loading = true
+			_set_status(Status.BUSY, "Loading model %s… %ds" % [model, elapsed / 1000])
+			get_tree().create_timer(0.5).timeout.connect(_poll_load))
+
+
+func _finish_load(model: String, ok: bool, msg: String) -> void:
+	_loading_model = ""
+	var retry := _retry_after_load
+	var manual := _retry_manual
+	_retry_after_load = false
+	_retry_manual = false
+	if ok:
+		_clear_error()
+		_set_status(Status.IDLE, "Model %s loaded" % model)
+	else:
+		_report_error(msg)
+	model_ready.emit(model, ok, msg)
+	# Ask again for the suggestion that triggered the load.
+	if ok and retry and is_instance_valid(_editor) and _editor.has_focus():
+		_request_completion(manual)
+
+
+## Small JSON request helper: cb(ok, http_code, json_or_null, error_message).
+func _fetch(method: int, url: String, body: Variant, cb: Callable) -> void:
+	var http := HTTPRequest.new()
+	http.timeout = float(_cfg["server/timeout_s"])
+	add_child(http)
+	http.request_completed.connect(func(result: int, code: int, _h: PackedStringArray, raw: PackedByteArray) -> void:
+		http.queue_free()
+		if result != HTTPRequest.RESULT_SUCCESS:
+			cb.call(false, 0, null, _result_name(result))
+			return
+		var text := raw.get_string_from_utf8()
+		var json := _parse_json(text)
+		var ok := code >= 200 and code < 300
+		cb.call(ok, code, json, "" if ok else _error_message(code, text, json)))
+	var err := http.request(url, request_headers(), method, JSON.stringify(body) if body != null else "")
+	if err != OK:
+		http.queue_free()
+		cb.call(false, 0, null, error_string(err))
+
+
+func _parse_json(text: String) -> Variant:
+	if text.is_empty():
+		return null
+	var j := JSON.new()
+	return j.data if j.parse(text) == OK else null
+
+
+## The message from an OpenAI/llama.cpp style error body, or the raw text.
+func _error_message(code: int, text: String, json: Variant) -> String:
+	if json is Dictionary:
+		var e: Variant = json.get("error")
+		if e is Dictionary and e.has("message"):
+			return str(e.message)
+		if e is String:
+			return e
+	return "HTTP %d: %s" % [code, text.left(300)]
 
 
 func _set_status(state: Status, text: String) -> void:
@@ -463,7 +663,7 @@ func _cancel_request() -> void:
 		_http.queue_free()
 	_http = null
 	_pending = {}
-	if status_state == Status.BUSY:
+	if status_state == Status.BUSY and _loading_model == "":
 		_set_status(Status.IDLE, "Idle")
 
 
@@ -479,12 +679,26 @@ func _request_completion(manual: bool) -> void:
 		return
 	_cancel_request()
 
+	var model := str(_cfg["server/model"]).strip_edges()
+	var query := ""
+	if router_mode:
+		if model == "":
+			_report_error("llama-server is in router mode: choose a model in the Llama Complete panel")
+			return
+		if _loading_model != "":
+			# Retry once the model is up instead of queueing requests behind the load.
+			_retry_after_load = true
+			_retry_manual = _retry_manual or manual
+			return
+		# Fail fast instead of blocking while the router loads the model.
+		query = "?autoload=false"
+
 	var ctx := _build_context()
 	var backend := int(_cfg["server/backend"])
 	var url: String
 	var body: Dictionary
 	if backend == Backend.INFILL:
-		url = server_base() + "/infill"
+		url = server_base() + "/infill" + query
 		body = {
 			"input_prefix": ctx.input_prefix,
 			"input_suffix": ctx.input_suffix,
@@ -502,7 +716,7 @@ func _request_completion(manual: bool) -> void:
 			"response_fields": ["content", "timings/prompt_n", "timings/predicted_n", "timings/prompt_ms", "timings/predicted_ms"],
 		}
 	else:
-		url = server_base() + "/v1/completions"
+		url = server_base() + "/v1/completions" + query
 		body = {
 			"prompt": _fill_template(str(_cfg["server/fim_template"]), {
 				"prefix": ctx.input_prefix + ctx.middle,
@@ -512,7 +726,6 @@ func _request_completion(manual: bool) -> void:
 			"temperature": float(_cfg["generation/temperature"]),
 			"stream": false,
 		}
-	var model := str(_cfg["server/model"]).strip_edges()
 	if model != "":
 		body["model"] = model
 
@@ -533,6 +746,8 @@ func _request_completion(manual: bool) -> void:
 		"line_suffix": ctx.line_suffix,
 		"next_line": ctx.next_line,
 		"backend": backend,
+		"model": model,
+		"manual": manual,
 		"t0": Time.get_ticks_msec(),
 	}
 	if _cfg["debug/log_requests"]:
@@ -645,10 +860,25 @@ func _on_request_completed(result: int, code: int, _headers: PackedStringArray, 
 		_report_error("request to %s failed (%s)" % [_cfg["server/endpoint"], _result_name(result)])
 		return
 	var text := body.get_string_from_utf8()
+	var json: Variant = _parse_json(text)
 	if code < 200 or code >= 300:
-		_report_error("HTTP %d: %s" % [code, text.left(400)])
+		var msg := _error_message(code, text, json)
+		if msg == "model is not loaded":
+			if _cfg["server/load_model_on_demand"]:
+				_retry_after_load = true
+				_retry_manual = _retry_manual or p.manual
+				load_model(p.model)
+			else:
+				_report_error("model %s is not loaded on the router: load it, or turn on Load model on demand" % p.model)
+			return
+		if msg == "model name is missing from the request":
+			# Router mode that the probe missed (e.g. the server was restarted as a router).
+			router_mode = true
+			refresh_router_models()
+			_report_error("llama-server is in router mode: choose a model in the Llama Complete panel")
+			return
+		_report_error("HTTP %d: %s" % [code, msg] if not msg.begins_with("HTTP ") else msg)
 		return
-	var json: Variant = JSON.parse_string(text)
 	if typeof(json) != TYPE_DICTIONARY:
 		_report_error("unexpected response: %s" % text.left(400))
 		return

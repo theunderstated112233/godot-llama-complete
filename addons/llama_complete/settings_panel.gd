@@ -12,6 +12,7 @@ const LABELS := {
 	"server/endpoint": "Endpoint",
 	"server/api_key": "API key",
 	"server/model": "Model",
+	"server/load_model_on_demand": "Load model on demand",
 	"server/timeout_s": "Timeout",
 	"server/fim_template": "FIM template",
 	"context/prefix_lines": "Lines before caret",
@@ -32,7 +33,8 @@ const TOOLTIPS := {
 	"server/backend": "llama.cpp /infill uses the model's own FIM tokens and sends open scripts as context.\nOpenAI-compatible /v1/completions builds the prompt from the FIM template below.",
 	"server/endpoint": "Base URL of the server, e.g. http://127.0.0.1:8012",
 	"server/api_key": "Sent as 'Authorization: Bearer <key>' (llama-server --api-key). Leave empty if not needed.",
-	"server/model": "Only needed when the server hosts several models (router mode, vLLM, LM Studio...).",
+	"server/model": "Which model to use. Required when llama-server runs in router mode (started without -m); pick one from ▾.\nOptional for a single-model server.",
+	"server/load_model_on_demand": "Router mode: when the chosen model isn't loaded, load it (POST /models/load), show progress, and retry the suggestion once it's ready.\nWhen off, suggestions fail until you load the model yourself.",
 	"server/fim_template": "Used only by the /v1/completions backend. {prefix} and {suffix} are replaced with the code around the caret.",
 	"context/include_open_scripts": "Send the other scripts open in the script editor as extra context (llama.cpp /infill only).",
 	"context/open_scripts_max_chars": "Total characters of other open scripts to send.",
@@ -82,7 +84,9 @@ func _ready() -> void:
 	_refresh()
 	_on_status(plugin.status_state, plugin.status_text)
 	plugin.status_changed.connect(_on_status)
+	plugin.router_changed.connect(_on_router_changed)
 	EditorInterface.get_editor_settings().settings_changed.connect(_refresh)
+	_on_router_changed()
 
 
 func _exit_tree() -> void:
@@ -91,6 +95,8 @@ func _exit_tree() -> void:
 		es.settings_changed.disconnect(_refresh)
 	if is_instance_valid(plugin) and plugin.status_changed.is_connected(_on_status):
 		plugin.status_changed.disconnect(_on_status)
+	if is_instance_valid(plugin) and plugin.router_changed.is_connected(_on_router_changed):
+		plugin.router_changed.disconnect(_on_router_changed)
 
 
 # --- Building -----------------------------------------------------------------
@@ -245,6 +251,9 @@ func _make_control(key: String, default: Variant, type: int, hint: int, hint_str
 				_model_menu.get_popup().add_item("(press Test connection)")
 				_model_menu.get_popup().set_item_disabled(0, true)
 				_model_menu.get_popup().index_pressed.connect(_on_model_picked)
+				_model_menu.about_to_popup.connect(func() -> void:
+					if plugin.router_mode:
+						plugin.refresh_router_models())
 				row.add_child(_model_menu)
 				return row
 			return le
@@ -298,6 +307,7 @@ func _update_backend_dependent() -> void:
 		_set_row_enabled(key, not infill)
 	for key in ["context/include_open_scripts", "context/open_scripts_max_chars", "generation/t_max_prompt_ms", "generation/t_max_predict_ms"]:
 		_set_row_enabled(key, infill)
+	_set_row_enabled("server/load_model_on_demand", plugin.router_mode)
 
 
 func _set_row_enabled(key: String, on: bool) -> void:
@@ -333,37 +343,95 @@ func _reset_defaults() -> void:
 
 
 func _on_model_picked(index: int) -> void:
-	var id := _model_menu.get_popup().get_item_text(index)
+	var popup := _model_menu.get_popup()
+	var id := str(popup.get_item_metadata(index))
 	plugin.set_setting("server/model", id)
 	_refresh()
+	# In router mode, start loading the picked model now so the first suggestion is fast.
+	if plugin.router_mode and plugin.get_setting("server/load_model_on_demand") and not plugin.router_model_ready(id):
+		plugin.load_model(id)
+
+
+func _on_router_changed() -> void:
+	var le: LineEdit = _controls.get("server/model")
+	if le:
+		le.placeholder_text = "required: pick a model from ▾" if plugin.router_mode else "optional"
+	if plugin.router_mode:
+		_fill_model_menu(plugin.router_models)
+	_update_backend_dependent()
 
 
 # --- Connection test ----------------------------------------------------------
-# Runs a short chain of requests, one after another:
-#   llama.cpp /infill backend: GET /props (model), GET /v1/models, POST /infill (FIM support)
-#   /v1/completions backend:   GET /v1/models, POST /v1/completions
+# First the plugin probes the server (GET /props) to detect router mode.
+#   Single model: GET /props (model), GET /v1/models, POST /infill or /v1/completions
+#   Router:       GET /models, load the chosen model if needed, POST /infill or /v1/completions
 
 func _test_connection() -> void:
 	var base: String = plugin.server_base()
-	var infill: bool = int(plugin.get_setting("server/backend")) == 0
+	_test_btn.disabled = true
 	_test_steps = []
+	_test_info = {}
+	_set_test_result(Color(0.95, 0.75, 0.2), "Testing " + base + " …")
+	plugin.probe_server()
+	var r: Array = await plugin.probe_finished
+	if not r[0]:
+		_fail_test(r[1])
+		return
+	if plugin.router_mode:
+		await _test_router()
+		return
+	var infill: bool = int(plugin.get_setting("server/backend")) == 0
 	if infill:
 		_test_steps.append({"name": "props", "method": HTTPClient.METHOD_GET, "url": base + "/props"})
 	_test_steps.append({"name": "models", "method": HTTPClient.METHOD_GET, "url": base + "/v1/models"})
-	if infill:
-		_test_steps.append({"name": "infill", "method": HTTPClient.METHOD_POST, "url": base + "/infill",
-			"body": {"input_prefix": "func add(a, b):\n", "input_suffix": "\n", "prompt": "\t", "n_predict": 8, "cache_prompt": false}})
-	else:
-		var body := {"prompt": "# hello", "max_tokens": 4, "stream": false}
-		var model := str(plugin.get_setting("server/model")).strip_edges()
-		if model != "":
-			body["model"] = model
-		_test_steps.append({"name": "completions", "method": HTTPClient.METHOD_POST, "url": base + "/v1/completions", "body": body})
-	_test_btn.disabled = true
-	_set_test_result(Color(0.95, 0.75, 0.2), "Testing " + base + " …")
-	_test_info = {}
+	_test_steps.append(_generation_step(""))
 	_run_next_step()
 
+
+func _test_router() -> void:
+	_test_info.router = true
+	var model := str(plugin.get_setting("server/model")).strip_edges()
+	var n: int = plugin.router_models.size()
+	if model == "":
+		_test_btn.disabled = false
+		_set_test_result(Color(0.95, 0.75, 0.2), "Router mode · %d models · pick a model from ▾" % n)
+		return
+	if plugin.router_model(model).is_empty():
+		_fail_test("router has no model '%s' (%d models available, see ▾)" % [model, n])
+		return
+	_test_info.model_path = model
+	if not plugin.router_model_ready(model):
+		_set_test_result(Color(0.95, 0.75, 0.2), "Router mode · loading %s…" % model)
+		plugin.load_model(model)
+		while true:
+			var r: Array = await plugin.model_ready
+			if r[0] != model:
+				continue
+			if not r[1]:
+				_fail_test(r[2])
+				return
+			break
+	_test_steps = [_generation_step("?autoload=false")]
+	_run_next_step()
+
+
+## The request that proves generation (and, for /infill, FIM support) works.
+func _generation_step(query: String) -> Dictionary:
+	var base: String = plugin.server_base()
+	var model := str(plugin.get_setting("server/model")).strip_edges()
+	var body: Dictionary
+	var step: Dictionary
+	if int(plugin.get_setting("server/backend")) == 0:
+		body = {"input_prefix": "func add(a, b):\n", "input_suffix": "\n", "prompt": "\t", "n_predict": 8}
+		step = {"name": "infill", "url": base + "/infill" + query}
+	else:
+		body = {"prompt": "# hello", "max_tokens": 4, "stream": false}
+		step = {"name": "completions", "url": base + "/v1/completions" + query}
+	if model != "":
+		body["model"] = model
+	step.method = HTTPClient.METHOD_POST
+	step.body = body
+	return step
 
 
 func _run_next_step() -> void:
@@ -384,46 +452,44 @@ func _run_next_step() -> void:
 
 
 func _on_step_done(result: int, code: int, _headers: PackedStringArray, body: PackedByteArray, step: Dictionary) -> void:
-	var text := body.get_string_from_utf8()
-	var json: Variant = JSON.parse_string(text) if text != "" else null
 	if result != HTTPRequest.RESULT_SUCCESS:
 		_fail_test("can't reach %s (%s)" % [plugin.server_base(), plugin._result_name(result)])
 		return
+	var text := body.get_string_from_utf8()
+	var json: Variant = plugin._parse_json(text)
 	match step.name:
 		"props":
 			if code == 200 and json is Dictionary:
 				_test_info.model_path = str(json.get("model_path", "")).get_file()
-				_test_info.n_ctx = json.get("default_generation_settings", {}).get("n_ctx", null)
 		"models":
 			if code == 200 and json is Dictionary:
-				var ids := PackedStringArray()
+				var models := []
 				for m in json.get("data", []):
 					if m is Dictionary and m.has("id"):
-						ids.append(str(m.id))
-				_test_info.models = ids
-				_fill_model_menu(ids)
+						models.append({"id": str(m.id), "status": ""})
+				_test_info.models = models
+				_fill_model_menu(models)
 			elif code == 401:
 				_fail_test("unauthorized (HTTP 401): check the API key")
 				return
 		"infill", "completions":
 			if code < 200 or code >= 300:
-				var msg := text.left(300)
-				if json is Dictionary and json.get("error") is Dictionary:
-					msg = str(json.error.get("message", msg))
+				var msg: String = plugin._error_message(code, text, json)
 				if step.name == "infill" and code == 404:
 					msg = "server has no /infill endpoint; is this llama.cpp? Try the /v1/completions backend."
-				_fail_test("HTTP %d: %s" % [code, msg])
+				_fail_test(msg)
 				return
-			_test_info.ok = true
 	_run_next_step()
 
 
 func _finish_test() -> void:
 	_test_btn.disabled = false
 	var parts := PackedStringArray(["Connected"])
+	if _test_info.get("router", false):
+		parts.append("router")
 	var model: String = _test_info.get("model_path", "")
-	if model == "" and _test_info.has("models") and not (_test_info.models as PackedStringArray).is_empty():
-		model = (_test_info.models as PackedStringArray)[0]
+	if model == "" and not (_test_info.get("models", []) as Array).is_empty():
+		model = _test_info.models[0].id
 	if model != "":
 		parts.append(model)
 	if int(plugin.get_setting("server/backend")) == 0:
@@ -443,13 +509,22 @@ func _set_test_result(color: Color, text: String) -> void:
 	_test_label.tooltip_text = text
 
 
-func _fill_model_menu(ids: PackedStringArray) -> void:
+## models: [{id, status}]; status is shown next to the id when known (router mode).
+func _fill_model_menu(models: Array) -> void:
 	if _model_menu == null:
 		return
 	var popup := _model_menu.get_popup()
 	popup.clear()
-	if ids.is_empty():
+	if models.is_empty():
 		popup.add_item("(server reported no models)")
 		popup.set_item_disabled(0, true)
-	for id in ids:
-		popup.add_item(id)
+		return
+	var current := str(plugin.get_setting("server/model"))
+	for m in models:
+		var label: String = m.id
+		if str(m.get("status", "")) != "":
+			label += "   (" + str(m.status) + ")"
+		popup.add_radio_check_item(label)
+		var i := popup.item_count - 1
+		popup.set_item_metadata(i, m.id)
+		popup.set_item_checked(i, m.id == current)

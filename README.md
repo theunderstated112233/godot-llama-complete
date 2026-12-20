@@ -37,6 +37,25 @@ llama-server -m qwen2.5-coder-7b-q8_0.gguf --port 8012 -ngl 99 -fa on \
   -ub 1024 -b 1024 --ctx-size 0 --cache-reuse 256
 ```
 
+## Router mode
+
+llama-server can run as a router that loads and unloads models on demand. You start it
+without `-m`, for example `llama-server --models-dir ~/models`. The plugin detects this
+automatically.
+
+1. Open the **Llama Complete** panel and pick a model from the **▾** next to *Model*.
+   The list shows each model's status (loaded, unloaded, sleeping…). If the model you
+   pick isn't loaded, the plugin starts loading it right away.
+2. Completion requests include the model and `?autoload=false`. If the router has
+   unloaded the model, for example to make room for another one, the request fails
+   immediately instead of hanging. The plugin then loads the model with
+   `POST /models/load`, shows progress in the status line, and retries the suggestion
+   once the model is ready.
+
+Turn off **Load model on demand** if you'd rather load models yourself. Pick a model
+trained for FIM (e.g. Qwen2.5-Coder). Test connection reports an error when the
+selected model doesn't support infill.
+
 ## Keys
 
 | Key | Action |
@@ -59,7 +78,9 @@ The **Llama Complete** tab in the bottom panel shows:
 - A status line: idle, requesting, the latency and token count of the last suggestion,
   or the last error.
 - **Test connection**: checks the server is reachable, shows which model it runs, and
-  confirms it supports FIM. It also fills the model dropdown from `/v1/models`.
+  confirms it supports FIM. It also fills the model dropdown from `/v1/models` (or the
+  router's model list in router mode). In router mode it loads the selected model first
+  if needed.
 - Every setting below, grouped by section. Settings that don't apply to the current
   backend are dimmed.
 
@@ -78,7 +99,8 @@ panel always show the same values.
 | `server/backend` | llama.cpp `/infill` | or OpenAI-compatible `/v1/completions` |
 | `server/endpoint` | `http://127.0.0.1:8012` | |
 | `server/api_key` | | Sent as `Authorization: Bearer` (llama-server `--api-key`) |
-| `server/model` | | Only needed for multi-model servers / router mode |
+| `server/model` | | Required in router mode; optional for a single-model server |
+| `server/load_model_on_demand` | on | Router mode: load the selected model when it isn't loaded, then retry |
 | `server/fim_template` | Qwen-style | Only used by the `/v1/completions` backend: `{prefix}`, `{suffix}` |
 | `context/prefix_lines` / `suffix_lines` | 256 / 64 | Lines around the caret sent to the model |
 | `context/include_open_scripts` | on | Send other open scripts as extra context |
