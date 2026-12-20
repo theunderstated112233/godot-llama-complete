@@ -15,12 +15,17 @@ extends EditorPlugin
 ## The trigger shortcut (default Alt+Backslash) requests a suggestion manually.
 
 const GhostOverlay := preload("res://addons/llama_complete/ghost_overlay.gd")
+const SettingsPanel := preload("res://addons/llama_complete/settings_panel.gd")
+
+## Emitted when the request status changes; used by the settings panel.
+signal status_changed(state: Status, text: String)
 
 const PREFIX := "llama_complete/"
 const OVERLAY_META := &"_llama_complete_overlay"
 
 enum Backend { INFILL, OPENAI_COMPLETIONS }
 enum Accept { ALL, LINE, WORD }
+enum Status { IDLE, BUSY, OK, ERROR, OFF }
 
 ## [setting, default, type, hint, hint_string]
 const SETTINGS := [
@@ -59,6 +64,10 @@ var _edit_version := 0
 var _text_dirty := false
 var _caret_dirty := false
 var _last_error := ""
+var _panel: Control
+var _panel_button: Button
+var status_state := Status.IDLE
+var status_text := "Idle"
 
 # Suggestion state. The suggestion is anchored at the caret position it was
 # requested for; typing characters that match it just shortens it.
@@ -77,6 +86,10 @@ func _enter_tree() -> void:
 	_debounce.one_shot = true
 	_debounce.timeout.connect(_request_completion.bind(false))
 	add_child(_debounce)
+	_panel = SettingsPanel.new()
+	_panel.plugin = self
+	_panel_button = add_control_to_bottom_panel(_panel, "Llama Complete")
+	_set_status(Status.IDLE if _cfg["general/enabled"] else Status.OFF, "Idle" if _cfg["general/enabled"] else "Disabled")
 
 
 func _exit_tree() -> void:
@@ -96,6 +109,9 @@ func _exit_tree() -> void:
 				ce.remove_meta(OVERLAY_META)
 	if is_instance_valid(_debounce):
 		_debounce.queue_free()
+	if is_instance_valid(_panel):
+		remove_control_from_bottom_panel(_panel)
+		_panel.queue_free()
 
 
 func _process(_delta: float) -> void:
@@ -134,6 +150,45 @@ func _load_settings() -> void:
 	if not _cfg["general/enabled"]:
 		_cancel_request()
 		_dismiss()
+		_set_status(Status.OFF, "Disabled")
+	elif status_state == Status.OFF:
+		_set_status(Status.IDLE, "Idle")
+
+
+## Settings metadata, for the panel: [key, default, type, hint, hint_string].
+func get_settings_meta() -> Array:
+	return SETTINGS
+
+
+func get_setting(key: String) -> Variant:
+	return _cfg.get(key)
+
+
+func set_setting(key: String, value: Variant) -> void:
+	# Emits EditorSettings.settings_changed, which reloads _cfg.
+	EditorInterface.get_editor_settings().set_setting(PREFIX + key, value)
+
+
+## Endpoint with any API path the user may have pasted stripped off.
+func server_base() -> String:
+	var base := str(_cfg["server/endpoint"]).strip_edges().trim_suffix("/")
+	for suffix in ["/infill", "/completions", "/v1"]:
+		base = base.trim_suffix(suffix)
+	return base
+
+
+func request_headers() -> PackedStringArray:
+	var headers := PackedStringArray(["Content-Type: application/json"])
+	var key := str(_cfg["server/api_key"]).strip_edges()
+	if key != "":
+		headers.append("Authorization: Bearer " + key)
+	return headers
+
+
+func _set_status(state: Status, text: String) -> void:
+	status_state = state
+	status_text = text
+	status_changed.emit(state, text)
 
 
 func _parse_shortcut(text: String) -> Dictionary:
@@ -408,6 +463,8 @@ func _cancel_request() -> void:
 		_http.queue_free()
 	_http = null
 	_pending = {}
+	if status_state == Status.BUSY:
+		_set_status(Status.IDLE, "Idle")
 
 
 func _request_completion(manual: bool) -> void:
@@ -424,11 +481,10 @@ func _request_completion(manual: bool) -> void:
 
 	var ctx := _build_context()
 	var backend := int(_cfg["server/backend"])
-	var endpoint := str(_cfg["server/endpoint"]).strip_edges().trim_suffix("/")
 	var url: String
 	var body: Dictionary
 	if backend == Backend.INFILL:
-		url = endpoint.trim_suffix("/infill") + "/infill"
+		url = server_base() + "/infill"
 		body = {
 			"input_prefix": ctx.input_prefix,
 			"input_suffix": ctx.input_suffix,
@@ -446,12 +502,7 @@ func _request_completion(manual: bool) -> void:
 			"response_fields": ["content", "timings/prompt_n", "timings/predicted_n", "timings/prompt_ms", "timings/predicted_ms"],
 		}
 	else:
-		if endpoint.ends_with("/v1/completions"):
-			url = endpoint
-		elif endpoint.ends_with("/v1"):
-			url = endpoint + "/completions"
-		else:
-			url = endpoint + "/v1/completions"
+		url = server_base() + "/v1/completions"
 		body = {
 			"prompt": _fill_template(str(_cfg["server/fim_template"]), {
 				"prefix": ctx.input_prefix + ctx.middle,
@@ -465,10 +516,7 @@ func _request_completion(manual: bool) -> void:
 	if model != "":
 		body["model"] = model
 
-	var headers := PackedStringArray(["Content-Type: application/json"])
-	var key := str(_cfg["server/api_key"]).strip_edges()
-	if key != "":
-		headers.append("Authorization: Bearer " + key)
+	var headers := request_headers()
 
 	_serial += 1
 	_http = HTTPRequest.new()
@@ -491,6 +539,7 @@ func _request_completion(manual: bool) -> void:
 		print_rich("[b][llama_complete][/b] POST ", url, " (prefix %d chars, suffix %d chars, %d extra chunks)" % [
 			str(ctx.input_prefix).length() + str(ctx.middle).length(),
 			str(ctx.input_suffix).length(), ctx.extra.size()])
+	_set_status(Status.BUSY, "Requesting…")
 	var err := _http.request(url, headers, HTTPClient.METHOD_POST, JSON.stringify(body))
 	if err != OK:
 		_report_error("could not start request to %s: %s" % [url, error_string(err)])
@@ -611,6 +660,11 @@ func _on_request_completed(result: int, code: int, _headers: PackedStringArray, 
 		if choices is Array and not (choices as Array).is_empty() and choices[0] is Dictionary:
 			content = str(choices[0].get("text", ""))
 	_clear_error()
+	var ms := Time.get_ticks_msec() - int(p.t0)
+	var tok: Variant = json.get("timings/predicted_n", json.get("timings", {}).get("predicted_n", json.get("usage", {}).get("completion_tokens", null)))
+	var stats := "%d ms" % ms
+	if tok != null:
+		stats += " · %d tokens" % int(tok)
 
 	if _cfg["debug/log_requests"]:
 		# response_fields flattens nested keys, e.g. "timings/prompt_n".
@@ -623,16 +677,20 @@ func _on_request_completed(result: int, code: int, _headers: PackedStringArray, 
 
 	# Discard if the user has moved on since the request was made.
 	var ce := _editor
-	if not is_instance_valid(ce) or ce != p.editor or _edit_version != p.version:
-		return
-	if ce.get_caret_count() != 1 or ce.has_selection(0):
-		return
-	if ce.get_caret_line(0) != p.line or ce.get_caret_column(0) != p.col:
+	var stale: bool = not is_instance_valid(ce) or ce != p.editor or _edit_version != p.version
+	if not stale:
+		stale = ce.get_caret_count() != 1 or ce.has_selection(0) \
+			or ce.get_caret_line(0) != p.line or ce.get_caret_column(0) != p.col
+	if stale:
+		_set_status(Status.IDLE, "Discarded (caret moved): " + stats)
 		return
 
 	content = _postprocess(content, p)
 	if content != "":
 		_set_anchor(content)
+		_set_status(Status.OK, "Suggestion: " + stats)
+	else:
+		_set_status(Status.OK, "No suggestion: " + stats)
 
 
 func _postprocess(content: String, p: Dictionary) -> String:
@@ -660,6 +718,7 @@ func _postprocess(content: String, p: Dictionary) -> String:
 
 
 func _report_error(msg: String) -> void:
+	_set_status(Status.ERROR, msg)
 	# Only report when the error changes, so a stopped server doesn't spam the log.
 	if msg == _last_error:
 		return

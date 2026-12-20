@@ -51,10 +51,23 @@ llama-server -m qwen2.5-coder-7b-q8_0.gguf --port 8012 -ngl 99 -fa on \
 While Godot's own autocomplete popup is open, the ghost text is hidden and `Tab`
 goes to the popup as usual.
 
+## Settings panel
+
+The **Llama Complete** tab in the bottom panel shows:
+
+- **Enabled** and **Auto-trigger** toggles.
+- A status line: idle, requesting, the latency and token count of the last suggestion,
+  or the last error.
+- **Test connection**: checks the server is reachable, shows which model it runs, and
+  confirms it supports FIM. It also fills the model dropdown from `/v1/models`.
+- Every setting below, grouped by section. Settings that don't apply to the current
+  backend are dimmed.
+
 ## Settings
 
-All settings are under *Editor → Editor Settings → Llama Complete* and apply to every
-project.
+Settings are stored in Godot's editor settings, so they apply to every project. You can
+also find them under *Editor → Editor Settings → Llama Complete*. That dialog and the
+panel always show the same values.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
