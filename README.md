@@ -159,3 +159,7 @@ FIM templates for other model families (`/v1/completions` backend):
   top of the lines below the caret until you accept or dismiss it.
 - Only works in the script editor (GDScript and other text files). The shader editor
   isn't supported.
+
+## License
+
+MIT; see [LICENSE](LICENSE). A copy is included in `addons/llama_complete/` so it travels with the addon.
