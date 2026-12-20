@@ -12,6 +12,8 @@ extends EditorPlugin
 ##   Shift+Tab    accept the next line
 ##   Ctrl+Right   accept the next word (Option+Right on macOS)
 ##   Esc          dismiss
+## While Godot's autocomplete popup is open the suggestion stays visible (first
+## line only); Tab accepts it and closes the popup, Enter picks the popup item.
 ## The trigger shortcut (default Alt+Backslash) requests a suggestion manually.
 ##
 ## llama-server router mode (started without a model) is detected via
@@ -46,6 +48,7 @@ const SETTINGS := [
 	["general/debounce_ms", 250, TYPE_INT, PROPERTY_HINT_RANGE, "0,5000,10,suffix:ms"],
 	["general/trigger_shortcut", "Alt+Backslash", TYPE_STRING, PROPERTY_HINT_PLACEHOLDER_TEXT, "e.g. Alt+Backslash, Ctrl+Shift+Space"],
 	["general/max_line_suffix", 8, TYPE_INT, PROPERTY_HINT_RANGE, "0,200,1"],
+	["general/tab_accepts_over_popup", true, TYPE_BOOL, PROPERTY_HINT_NONE, ""],
 	["server/backend", Backend.INFILL, TYPE_INT, PROPERTY_HINT_ENUM, "llama.cpp /infill,OpenAI-compatible /v1/completions"],
 	["server/endpoint", "http://127.0.0.1:8012", TYPE_STRING, PROPERTY_HINT_PLACEHOLDER_TEXT, "http://127.0.0.1:8012"],
 	["server/api_key", "", TYPE_STRING, PROPERTY_HINT_PASSWORD, ""],
@@ -479,9 +482,14 @@ func _redraw() -> void:
 
 ## Called by the overlay.
 func get_ghost_text(ce: CodeEdit) -> String:
-	if ce != _editor or _suggestion == "" or _completion_popup_open():
+	if ce != _editor:
 		return ""
 	return _suggestion
+
+
+## Called by the overlay: whether Godot's autocomplete popup is showing.
+func completion_popup_open() -> bool:
+	return _completion_popup_open()
 
 
 ## Called by the overlay.
@@ -522,23 +530,34 @@ func _on_gui_input(event: InputEvent) -> void:
 		_debounce.stop()
 		_request_completion(true)
 		return
-	if _suggestion == "" or _completion_popup_open():
+	if _suggestion == "":
 		return
+	var popup := _completion_popup_open()
 	var word_mod := k.alt_pressed if OS.get_name() == "macOS" else k.ctrl_pressed
+	var kind: Accept
 	match k.keycode:
 		KEY_TAB:
 			if k.ctrl_pressed or k.alt_pressed or k.meta_pressed:
 				return
-			_accept(Accept.LINE if k.shift_pressed else Accept.ALL)
+			if popup and not k.shift_pressed and not _cfg["general/tab_accepts_over_popup"]:
+				return # Let Tab pick the autocomplete item.
+			kind = Accept.LINE if k.shift_pressed else Accept.ALL
 		KEY_RIGHT:
 			if not word_mod or k.shift_pressed:
 				return
-			_accept(Accept.WORD)
+			kind = Accept.WORD
 		KEY_ESCAPE:
+			if popup:
+				return # First Esc closes the autocomplete popup.
 			_cancel_request()
 			_dismiss()
+			_editor.accept_event()
+			return
 		_:
 			return
+	if popup:
+		_editor.cancel_code_completion()
+	_accept(kind)
 	_editor.accept_event()
 
 
@@ -733,7 +752,11 @@ func _request_completion(manual: bool) -> void:
 
 	_serial += 1
 	_http = HTTPRequest.new()
-	_http.use_threads = true
+	# Not threaded on purpose: cancelling a threaded HTTPRequest blocks the main
+	# thread until the server answers, which stalls the editor on every keystroke
+	# typed while a request is in flight. Non-threaded cancel just closes the
+	# socket, which also makes llama-server stop generating.
+	_http.use_threads = false
 	_http.timeout = float(_cfg["server/timeout_s"])
 	add_child(_http)
 	_http.request_completed.connect(_on_request_completed.bind(_serial, _http))

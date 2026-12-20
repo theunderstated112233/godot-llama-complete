@@ -67,8 +67,10 @@ selected model doesn't support infill.
 | `Ctrl+→` (`Option+→` on macOS) | Accept the next word |
 | `Esc` | Dismiss |
 
-While Godot's own autocomplete popup is open, the ghost text is hidden and `Tab`
-goes to the popup as usual.
+While Godot's autocomplete popup is open, the suggestion stays visible. Only its first
+line is shown (with `…` if there's more), so it doesn't cover the popup. `Tab` accepts
+the suggestion and closes the popup, and `Enter` picks the popup item. To give `Tab` to
+the popup instead, turn off **Tab beats autocomplete** (`general/tab_accepts_over_popup`).
 
 ## Settings panel
 
@@ -96,6 +98,7 @@ panel always show the same values.
 | `general/debounce_ms` | 250 | Length of that pause |
 | `general/trigger_shortcut` | `Alt+Backslash` | e.g. `Ctrl+Shift+Space` |
 | `general/max_line_suffix` | 8 | Don't auto-trigger when more than this many characters follow the caret |
+| `general/tab_accepts_over_popup` | on | `Tab` accepts the suggestion even while the autocomplete popup is open |
 | `server/backend` | llama.cpp `/infill` | or OpenAI-compatible `/v1/completions` |
 | `server/endpoint` | `http://127.0.0.1:8012` | |
 | `server/api_key` | | Sent as `Authorization: Bearer` (llama-server `--api-key`) |

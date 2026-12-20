@@ -61,6 +61,12 @@ func _draw() -> void:
 
 	var lines := text.split("\n")
 	var line_suffix := ce.get_line(line).substr(col)
+	# Godot draws its autocomplete popup below (or above) the caret line, in the
+	# same canvas item as the code. Only the caret line is safe to paint then.
+	var truncated := false
+	if plugin.completion_popup_open() and lines.size() > 1:
+		lines = PackedStringArray([lines[0]])
+		truncated = true
 
 	for i in lines.size():
 		var y := top + i * line_h
@@ -69,12 +75,14 @@ func _draw() -> void:
 		var x0 := caret_x if i == 0 else line_start_x
 		# Cover whatever is underneath so the ghost text is readable.
 		if i == 0:
-			if line_suffix != "" or lines.size() > 1:
+			if line_suffix != "" or lines.size() > 1 or truncated:
 				draw_rect(Rect2(caret_x, y, right - caret_x, line_h), cur_bg)
 		else:
 			draw_rect(Rect2(text_left, y, right - text_left, line_h), bg)
 		var x := _draw_tabbed(font, font_size, lines[i], x0, line_start_x, y + baseline_off, tab_w, ghost)
-		if i == lines.size() - 1 and line_suffix != "":
+		if truncated:
+			draw_string(font, Vector2(x, y + baseline_off), " …", HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, ghost)
+		elif i == lines.size() - 1 and line_suffix != "":
 			_draw_tabbed(font, font_size, line_suffix, x, line_start_x, y + baseline_off, tab_w, normal)
 
 
