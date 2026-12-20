@@ -204,6 +204,7 @@ func _send() -> void:
 	_job.indent = indent
 	_job.line_prefix = line_prefix
 	_job.lead = lead
+	_job.line_rest_blank = replace or cur_line.substr(_job.col).strip_edges() == ""
 
 	var n_before := int(plugin.get_setting("context/prefix_lines"))
 	var n_after := int(plugin.get_setting("context/suffix_lines"))
@@ -230,6 +231,10 @@ func _send() -> void:
 		else:
 			prefix += indent + "# " + instruction.replace("\n", " ") + "\n"
 		var middle: String = indent if replace else _job.line_prefix + lead
+		# Indentation-only middles are left out (see plugin.gd strip_caret_indent).
+		_job.ws_middle = middle if middle.strip_edges() == "" else ""
+		if _job.ws_middle != "":
+			middle = ""
 		var suffix: String = ("" if replace else cur_line.substr(_job.col)) + "\n" + after
 		if int(plugin.get_setting("server/backend")) == 0:
 			url = base + "/infill"
@@ -279,6 +284,9 @@ func _send() -> void:
 			"temperature": float(plugin.get_setting("inline/temperature")),
 			"stream": false,
 		}
+		if plugin.get_setting("inline/disable_thinking"):
+			# Reasoning models (Qwen3.x...) otherwise think for many seconds first.
+			body["chat_template_kwargs"] = {"enable_thinking": false}
 		_job.before_anchor = _last_nonblank(before + _job.line_prefix)
 		_job.after_anchor = _first_nonblank(cur_line.substr(_job.col) + "\n" + after) if not replace else _first_nonblank(after)
 	if model != "":
@@ -326,6 +334,7 @@ func _on_response(result: int, code: int, _headers: PackedStringArray, raw: Pack
 		var choices: Variant = json.get("choices", [])
 		if choices is Array and not choices.is_empty():
 			out = str(choices[0].get("message", {}).get("content", ""))
+		out = _strip_thinking(out)
 		out = _extract_code(out)
 		out = _trim_echoed_context(out, _job.get("before_anchor", ""), _job.get("after_anchor", ""))
 	elif json.has("content"):
@@ -345,7 +354,7 @@ func _on_response(result: int, code: int, _headers: PackedStringArray, raw: Pack
 	if not is_instance_valid(ce):
 		return
 	if _job.replace:
-		var new_text: String = _job.indent + out if _job.mode == Mode.FIM else _reindent(out, _job.indent, ce, true)
+		var new_text: String = _job.indent + plugin.strip_caret_indent(out, _job.get("ws_middle", ""), true) if _job.mode == Mode.FIM else _reindent(out, _job.indent, ce, true)
 		preview = {"editor": ce, "from": _job.from, "to": _job.to, "new_lines": new_text.split("\n")}
 		ce.deselect()
 		ce.set_caret_line(_job.from)
@@ -357,6 +366,12 @@ func _on_response(result: int, code: int, _headers: PackedStringArray, raw: Pack
 		ce.set_caret_line(_job.line)
 		ce.set_caret_column(_job.col)
 		var insert := out
+		if _job.mode == Mode.FIM and _job.get("ws_middle", "") != "":
+			# Generated from column 0: drop the indentation the line already has.
+			# ws_middle = what the line has (line_prefix) + the indent we add (lead).
+			insert = plugin.strip_caret_indent(out, _job.ws_middle, _job.get("line_rest_blank", true))
+			plugin.show_inline_suggestion(_job.lead + insert, ms)
+			return
 		if _job.mode == Mode.CHAT:
 			insert = _reindent(out, _job.indent, ce, false)
 		plugin.show_inline_suggestion(_job.lead + insert, ms)
@@ -510,6 +525,16 @@ static func _last_nonblank(s: String) -> String:
 		if lines[i].strip_edges() != "":
 			return lines[i].strip_edges()
 	return ""
+
+
+## Removes <think>…</think> blocks some servers leave in the reply text.
+static func _strip_thinking(reply: String) -> String:
+	var re := RegEx.create_from_string("(?s)<think>.*?</think>")
+	reply = re.sub(reply, "", true)
+	var open := reply.find("<think>")
+	if open != -1:
+		reply = reply.substr(0, open) # Unterminated: the budget ran out mid-thought.
+	return reply
 
 
 ## The first fenced code block of a chat reply, or the reply itself.

@@ -31,6 +31,7 @@ const LABELS := {
 	"inline/max_tokens": "Max tokens",
 	"inline/temperature": "Temperature",
 	"inline/timeout_s": "Timeout",
+	"inline/disable_thinking": "Disable thinking",
 }
 
 const TOOLTIPS := {
@@ -55,6 +56,7 @@ const TOOLTIPS := {
 	"inline/chat_model": "Model for Chat mode (e.g. an instruct model on a router). Empty = the Model above.",
 	"inline/max_tokens": "Maximum tokens generated for an inline edit.",
 	"inline/temperature": "Used by Chat mode and the /v1/completions backend.",
+	"inline/disable_thinking": "Chat mode: ask reasoning models (Qwen3.x and similar) to answer without thinking first, via chat_template_kwargs.enable_thinking=false. Much faster (about 1 s instead of 11 s on Qwen3.8-27B).",
 	"inline/timeout_s": "Inline edits can be long, and in router mode the model may need loading first.",
 	"debug/log_requests": "Print every request, its timing and the result to the Output panel.",
 }
@@ -334,6 +336,7 @@ func _update_backend_dependent() -> void:
 	_set_row_enabled("server/load_model_on_demand", plugin.router_mode)
 	var chat: bool = int(plugin.get_setting("inline/mode")) == 1
 	_set_row_enabled("inline/chat_model", chat)
+	_set_row_enabled("inline/disable_thinking", chat)
 	_set_row_enabled("inline/temperature", chat or not infill)
 	var title: Label = _section_titles.get("inline")
 	if title:

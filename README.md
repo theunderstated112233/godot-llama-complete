@@ -22,8 +22,11 @@ Copy `addons/llama_complete` into your project's `addons/` folder, then enable
 
 ## Run a FIM model
 
-You need a model trained for FIM, such as Qwen2.5-Coder. General chat models
-usually return nothing. The quickest setup uses llama.cpp's presets, which download
+You need a model whose GGUF has FIM tokens and that handles FIM well. Coder models
+such as Qwen2.5-Coder are the safe choice. Recent general Qwen models (tested:
+Qwen3.8-27B) also work, and you can use them for both suggestions and Ctrl+I chat
+mode. Models without FIM training usually return nothing; **Test connection** tells
+you whether `/infill` is supported. The quickest setup uses llama.cpp's presets, which download
 the model and listen on port 8012, the plugin's default:
 
 ```sh
@@ -143,6 +146,7 @@ panel always show the same values.
 | `inline/chat_model` | | Model for Chat mode; empty = **Model** |
 | `inline/max_tokens` | 512 | Max tokens per inline edit |
 | `inline/temperature` | 0.2 | Chat mode and the `/v1/completions` backend |
+| `inline/disable_thinking` | on | Chat mode: send `enable_thinking=false` so reasoning models answer right away (~1 s instead of ~11 s on Qwen3.8-27B) |
 | `inline/timeout_s` | 120 | Inline edits can be long; a router may need to load the model |
 | `debug/log_requests` | off | Print each request, its timing and its result to the Output panel |
 

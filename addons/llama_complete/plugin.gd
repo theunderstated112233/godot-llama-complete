@@ -73,6 +73,7 @@ const SETTINGS := [
 	["inline/max_tokens", 512, TYPE_INT, PROPERTY_HINT_RANGE, "16,8192,1"],
 	["inline/temperature", 0.2, TYPE_FLOAT, PROPERTY_HINT_RANGE, "0,2,0.01"],
 	["inline/timeout_s", 120.0, TYPE_FLOAT, PROPERTY_HINT_RANGE, "5,600,1,suffix:s"],
+	["inline/disable_thinking", true, TYPE_BOOL, PROPERTY_HINT_NONE, ""],
 	["debug/log_requests", false, TYPE_BOOL, PROPERTY_HINT_NONE, ""],
 ]
 
@@ -798,6 +799,12 @@ func _request_completion(manual: bool) -> void:
 		query = "?autoload=false"
 
 	var ctx := _build_context()
+	# When only indentation precedes the caret, leave it out of the FIM middle:
+	# some models (e.g. Qwen3.x) repeat it, doubling the indent. The model then
+	# writes the line from column 0 and _strip_caret_indent() removes the part
+	# that is already typed.
+	var ws_middle: String = ctx.middle if str(ctx.middle).strip_edges() == "" else ""
+	var fim_middle: String = "" if ws_middle != "" else ctx.middle
 	var backend := int(_cfg["server/backend"])
 	var url: String
 	var body: Dictionary
@@ -807,7 +814,7 @@ func _request_completion(manual: bool) -> void:
 			"input_prefix": ctx.input_prefix,
 			"input_suffix": ctx.input_suffix,
 			"input_extra": ctx.extra,
-			"prompt": ctx.middle,
+			"prompt": fim_middle,
 			"n_predict": int(_cfg["generation/n_predict"]),
 			"n_indent": ctx.indent,
 			"top_k": 40,
@@ -823,7 +830,7 @@ func _request_completion(manual: bool) -> void:
 		url = server_base() + "/v1/completions" + query
 		body = {
 			"prompt": _fill_template(str(_cfg["server/fim_template"]), {
-				"prefix": ctx.input_prefix + ctx.middle,
+				"prefix": ctx.input_prefix + fim_middle,
 				"suffix": ctx.input_suffix,
 			}),
 			"max_tokens": int(_cfg["generation/n_predict"]),
@@ -852,6 +859,7 @@ func _request_completion(manual: bool) -> void:
 		"line": ctx.line,
 		"col": ctx.col,
 		"line_suffix": ctx.line_suffix,
+		"ws_middle": ws_middle,
 		"next_line": ctx.next_line,
 		"backend": backend,
 		"model": model,
@@ -1031,8 +1039,28 @@ func _on_request_completed(result: int, code: int, _headers: PackedStringArray, 
 		_set_status(Status.OK, "No suggestion: " + stats)
 
 
+## [param content] was generated for a line starting at column 0, but the
+## caret already sits after [param ws]. Drop the indentation that is already
+## there; if the model chose a shallower indent, keep the user's.
+## On an otherwise blank line ([param blank_line]), leading empty lines are
+## dropped too: models sometimes skip the caret line and start on the next.
+static func strip_caret_indent(content: String, ws: String, blank_line := false) -> String:
+	if ws == "":
+		return content
+	if blank_line:
+		while content.contains("\n") and content.get_slice("\n", 0).strip_edges() == "":
+			content = content.substr(content.find("\n") + 1)
+	if content.begins_with(ws):
+		return content.substr(ws.length())
+	var i := 0
+	while i < content.length() and (content[i] == " " or content[i] == "\t"):
+		i += 1
+	return content.substr(i)
+
+
 func _postprocess(content: String, p: Dictionary) -> String:
 	content = content.replace("\r\n", "\n")
+	content = strip_caret_indent(content, p.get("ws_middle", ""), str(p.line_suffix).strip_edges() == "")
 	# Trailing whitespace/newlines are never useful as ghost text.
 	content = content.rstrip(" \t\n")
 	if content.strip_edges() == "":
