@@ -63,10 +63,10 @@ const SETTINGS := [
 	["context/suffix_lines", 64, TYPE_INT, PROPERTY_HINT_RANGE, "0,8192,1"],
 	["context/include_open_scripts", true, TYPE_BOOL, PROPERTY_HINT_NONE, ""],
 	["context/open_scripts_max_chars", 16000, TYPE_INT, PROPERTY_HINT_RANGE, "0,500000,100"],
-	["generation/n_predict", 128, TYPE_INT, PROPERTY_HINT_RANGE, "1,4096,1"],
+	["generation/n_predict", 512, TYPE_INT, PROPERTY_HINT_RANGE, "1,4096,1"],
 	["generation/temperature", 0.1, TYPE_FLOAT, PROPERTY_HINT_RANGE, "0,2,0.01"],
 	["generation/t_max_prompt_ms", 500, TYPE_INT, PROPERTY_HINT_RANGE, "0,60000,10,suffix:ms"],
-	["generation/t_max_predict_ms", 1000, TYPE_INT, PROPERTY_HINT_RANGE, "0,60000,10,suffix:ms"],
+	["generation/t_max_predict_ms", 3000, TYPE_INT, PROPERTY_HINT_RANGE, "0,60000,10,suffix:ms"],
 	["inline/shortcut", "Ctrl+I", TYPE_STRING, PROPERTY_HINT_PLACEHOLDER_TEXT, "e.g. Ctrl+I"],
 	["inline/mode", 0, TYPE_INT, PROPERTY_HINT_ENUM, "FIM model (instruction as comment),Chat model (/v1/chat/completions)"],
 	["inline/chat_model", "", TYPE_STRING, PROPERTY_HINT_PLACEHOLDER_TEXT, "same as Model"],
@@ -74,6 +74,14 @@ const SETTINGS := [
 	["inline/temperature", 0.2, TYPE_FLOAT, PROPERTY_HINT_RANGE, "0,2,0.01"],
 	["inline/timeout_s", 120.0, TYPE_FLOAT, PROPERTY_HINT_RANGE, "5,600,1,suffix:s"],
 	["debug/log_requests", false, TYPE_BOOL, PROPERTY_HINT_NONE, ""],
+]
+
+## Bumped when a default changes; see _migrate_settings().
+const SETTINGS_VERSION := 2
+## [version that changed it, key, old default]
+const MIGRATIONS := [
+	[2, "generation/n_predict", 128],
+	[2, "generation/t_max_predict_ms", 1000],
 ]
 
 var _cfg := {}
@@ -119,6 +127,7 @@ var _anchor_suffix := ""
 
 func _enter_tree() -> void:
 	_register_settings()
+	_migrate_settings()
 	_load_settings()
 	EditorInterface.get_editor_settings().settings_changed.connect(_load_settings)
 	_debounce = Timer.new()
@@ -186,6 +195,26 @@ func _register_settings() -> void:
 			es.set_setting(path, s[1])
 		es.set_initial_value(path, s[1], false)
 		es.add_property_info({"name": path, "type": s[2], "hint": s[3], "hint_string": s[4]})
+
+
+## EditorSettings keep their stored value when a default changes, so settings
+## still at an old default are moved to the new one, once per version.
+func _migrate_settings() -> void:
+	var path := EditorInterface.get_editor_paths().get_config_dir().path_join("llama_complete.cfg")
+	var cf := ConfigFile.new()
+	cf.load(path)
+	var version := int(cf.get_value("settings", "version", 1))
+	if version >= SETTINGS_VERSION:
+		return
+	var es := EditorInterface.get_editor_settings()
+	for m in MIGRATIONS:
+		var key: String = m[1]
+		if version < int(m[0]) and es.has_setting(PREFIX + key) and es.get_setting(PREFIX + key) == m[2]:
+			for s in SETTINGS:
+				if s[0] == key:
+					es.set_setting(PREFIX + key, s[1])
+	cf.set_value("settings", "version", SETTINGS_VERSION)
+	cf.save(path)
 
 
 func _load_settings() -> void:

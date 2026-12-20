@@ -46,7 +46,7 @@ const TOOLTIPS := {
 	"server/fim_template": "Used only by the /v1/completions backend. {prefix} and {suffix} are replaced with the code around the caret.",
 	"context/include_open_scripts": "Send the other scripts open in the script editor as extra context (llama.cpp /infill only).",
 	"context/open_scripts_max_chars": "Total characters of other open scripts to send.",
-	"generation/n_predict": "Maximum number of tokens per suggestion.",
+	"generation/n_predict": "Maximum number of tokens per suggestion. The model usually stops earlier on its own (end of the block), and the generation time limit below also caps it.",
 	"generation/temperature": "Used only by the /v1/completions backend.",
 	"generation/t_max_prompt_ms": "llama.cpp: stop processing the prompt after this long (0 = no limit).",
 	"generation/t_max_predict_ms": "llama.cpp: stop generating after this long, once a full line exists (0 = no limit).",

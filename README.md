@@ -135,8 +135,8 @@ panel always show the same values.
 | `context/prefix_lines` / `suffix_lines` | 256 / 64 | Lines around the caret sent to the model |
 | `context/include_open_scripts` | on | Send other open scripts as extra context |
 | `context/open_scripts_max_chars` | 16000 | Total budget for that context |
-| `generation/n_predict` | 128 | Max tokens per suggestion |
-| `generation/t_max_prompt_ms` / `t_max_predict_ms` | 500 / 1000 | llama.cpp time limits that keep suggestions fast |
+| `generation/n_predict` | 512 | Max tokens per suggestion; the model usually stops earlier at the end of the block |
+| `generation/t_max_prompt_ms` / `t_max_predict_ms` | 500 / 3000 | llama.cpp time limits that keep suggestions fast |
 | `generation/temperature` | 0.1 | Only used by the `/v1/completions` backend |
 | `inline/shortcut` | `Ctrl+I` | Opens the inline edit prompt |
 | `inline/mode` | FIM model | FIM (instruction as comment) or Chat (`/v1/chat/completions`) |
