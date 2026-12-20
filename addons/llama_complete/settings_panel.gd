@@ -25,6 +25,12 @@ const LABELS := {
 	"generation/t_max_prompt_ms": "Prompt time limit",
 	"generation/t_max_predict_ms": "Generation time limit",
 	"debug/log_requests": "Log requests to Output",
+	"inline/shortcut": "Shortcut",
+	"inline/mode": "Generate with",
+	"inline/chat_model": "Chat model",
+	"inline/max_tokens": "Max tokens",
+	"inline/temperature": "Temperature",
+	"inline/timeout_s": "Timeout",
 }
 
 const TOOLTIPS := {
@@ -44,19 +50,26 @@ const TOOLTIPS := {
 	"generation/temperature": "Used only by the /v1/completions backend.",
 	"generation/t_max_prompt_ms": "llama.cpp: stop processing the prompt after this long (0 = no limit).",
 	"generation/t_max_predict_ms": "llama.cpp: stop generating after this long, once a full line exists (0 = no limit).",
+	"inline/shortcut": "Opens the inline edit prompt at the caret. Replaces Godot's Ctrl+I (Auto Indent) while the plugin is enabled; change it here to keep Auto Indent.",
+	"inline/mode": "FIM model: your instruction is written as a code comment and the completion model writes the code. Works with the same base model as suggestions.\nChat model: uses /v1/chat/completions; needs an instruct model (e.g. Qwen2.5-Coder-Instruct).",
+	"inline/chat_model": "Model for Chat mode (e.g. an instruct model on a router). Empty = the Model above.",
+	"inline/max_tokens": "Maximum tokens generated for an inline edit.",
+	"inline/temperature": "Used by Chat mode and the /v1/completions backend.",
+	"inline/timeout_s": "Inline edits can be long, and in router mode the model may need loading first.",
 	"debug/log_requests": "Print every request, its timing and the result to the Output panel.",
 }
 
-const SECTIONS := ["server", "general", "generation", "context", "debug"]
+const SECTIONS := ["server", "general", "inline", "generation", "context", "debug"]
 const SECTION_TITLES := {
 	"server": "Server",
 	"general": "Behaviour",
+	"inline": "Inline edit (Ctrl+I)",
 	"generation": "Generation",
 	"context": "Context",
 	"debug": "Debug",
 }
 ## Shown in the toolbar instead of the grid.
-const TOOLBAR_KEYS := ["general/enabled", "general/auto_trigger"]
+const TOOLBAR_KEYS := ["general/enabled", "general/auto_trigger", "general/tab_accepts_over_popup"]
 
 var plugin: EditorPlugin
 
@@ -72,6 +85,7 @@ var _model_menu: MenuButton
 var _http: HTTPRequest
 var _test_steps: Array = []
 var _test_info := {}
+var _section_titles := {}
 
 
 func _ready() -> void:
@@ -119,6 +133,13 @@ func _build_toolbar() -> void:
 	_auto_btn.toggled.connect(func(on: bool) -> void: _commit("general/auto_trigger", on))
 	bar.add_child(_auto_btn)
 	_controls["general/auto_trigger"] = _auto_btn
+
+	var tab_btn := CheckButton.new()
+	tab_btn.text = "Tab beats autocomplete"
+	tab_btn.tooltip_text = TOOLTIPS["general/tab_accepts_over_popup"]
+	tab_btn.toggled.connect(func(on: bool) -> void: _commit("general/tab_accepts_over_popup", on))
+	bar.add_child(tab_btn)
+	_controls["general/tab_accepts_over_popup"] = tab_btn
 
 	bar.add_child(VSeparator.new())
 	_status_dot = Label.new()
@@ -168,6 +189,7 @@ func _build_settings(scale: float) -> void:
 		box.custom_minimum_size.x = 360 * scale
 		var title := Label.new()
 		title.text = SECTION_TITLES[section]
+		_section_titles[section] = title
 		if bold:
 			title.add_theme_font_override(&"font", bold)
 		box.add_child(title)
@@ -310,6 +332,12 @@ func _update_backend_dependent() -> void:
 	for key in ["context/include_open_scripts", "context/open_scripts_max_chars", "generation/t_max_prompt_ms", "generation/t_max_predict_ms"]:
 		_set_row_enabled(key, infill)
 	_set_row_enabled("server/load_model_on_demand", plugin.router_mode)
+	var chat: bool = int(plugin.get_setting("inline/mode")) == 1
+	_set_row_enabled("inline/chat_model", chat)
+	_set_row_enabled("inline/temperature", chat or not infill)
+	var title: Label = _section_titles.get("inline")
+	if title:
+		title.text = "Inline edit (%s)" % str(plugin.get_setting("inline/shortcut"))
 
 
 func _set_row_enabled(key: String, on: bool) -> void:

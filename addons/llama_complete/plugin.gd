@@ -15,6 +15,8 @@ extends EditorPlugin
 ## While Godot's autocomplete popup is open the suggestion stays visible (first
 ## line only); Tab accepts it and closes the popup, Enter picks the popup item.
 ## The trigger shortcut (default Alt+Backslash) requests a suggestion manually.
+## The inline edit shortcut (default Ctrl+I) asks for code from an instruction;
+## see inline_edit.gd.
 ##
 ## llama-server router mode (started without a model) is detected via
 ## GET /props. Requests then name the configured model and use
@@ -23,6 +25,7 @@ extends EditorPlugin
 
 const GhostOverlay := preload("res://addons/llama_complete/ghost_overlay.gd")
 const SettingsPanel := preload("res://addons/llama_complete/settings_panel.gd")
+const InlineEdit := preload("res://addons/llama_complete/inline_edit.gd")
 
 ## Emitted when the request status changes; used by the settings panel.
 signal status_changed(state: Status, text: String)
@@ -64,11 +67,19 @@ const SETTINGS := [
 	["generation/temperature", 0.1, TYPE_FLOAT, PROPERTY_HINT_RANGE, "0,2,0.01"],
 	["generation/t_max_prompt_ms", 500, TYPE_INT, PROPERTY_HINT_RANGE, "0,60000,10,suffix:ms"],
 	["generation/t_max_predict_ms", 1000, TYPE_INT, PROPERTY_HINT_RANGE, "0,60000,10,suffix:ms"],
+	["inline/shortcut", "Ctrl+I", TYPE_STRING, PROPERTY_HINT_PLACEHOLDER_TEXT, "e.g. Ctrl+I"],
+	["inline/mode", 0, TYPE_INT, PROPERTY_HINT_ENUM, "FIM model (instruction as comment),Chat model (/v1/chat/completions)"],
+	["inline/chat_model", "", TYPE_STRING, PROPERTY_HINT_PLACEHOLDER_TEXT, "same as Model"],
+	["inline/max_tokens", 512, TYPE_INT, PROPERTY_HINT_RANGE, "16,8192,1"],
+	["inline/temperature", 0.2, TYPE_FLOAT, PROPERTY_HINT_RANGE, "0,2,0.01"],
+	["inline/timeout_s", 120.0, TYPE_FLOAT, PROPERTY_HINT_RANGE, "5,600,1,suffix:s"],
 	["debug/log_requests", false, TYPE_BOOL, PROPERTY_HINT_NONE, ""],
 ]
 
 var _cfg := {}
 var _trigger := {}
+var _inline_trigger := {}
+var _inline: Node
 var _word_re := RegEx.create_from_string("^(\\s*\\w+|\\s*[^\\w\\s]+|\\s+)")
 
 var _editor: CodeEdit
@@ -114,6 +125,9 @@ func _enter_tree() -> void:
 	_debounce.one_shot = true
 	_debounce.timeout.connect(_request_completion.bind(false))
 	add_child(_debounce)
+	_inline = InlineEdit.new()
+	_inline.plugin = self
+	add_child(_inline)
 	_panel = SettingsPanel.new()
 	_panel.plugin = self
 	_panel_button = add_control_to_bottom_panel(_panel, "Llama Complete")
@@ -139,6 +153,9 @@ func _exit_tree() -> void:
 				ce.remove_meta(OVERLAY_META)
 	if is_instance_valid(_debounce):
 		_debounce.queue_free()
+	if is_instance_valid(_inline):
+		_inline.close_box(false)
+		_inline.queue_free()
 	if is_instance_valid(_panel):
 		remove_control_from_bottom_panel(_panel)
 		_panel.queue_free()
@@ -177,6 +194,7 @@ func _load_settings() -> void:
 		var path: String = PREFIX + s[0]
 		_cfg[s[0]] = es.get_setting(path) if es.has_setting(path) else s[1]
 	_trigger = _parse_shortcut(str(_cfg["general/trigger_shortcut"]))
+	_inline_trigger = _parse_shortcut(str(_cfg["inline/shortcut"]))
 	if not _cfg["general/enabled"]:
 		_cancel_request()
 		_dismiss()
@@ -415,12 +433,16 @@ func _parse_shortcut(text: String) -> Dictionary:
 
 
 func _matches_trigger(k: InputEventKey) -> bool:
-	if _trigger.is_empty() or _trigger.key == KEY_NONE:
+	return _matches_shortcut(k, _trigger)
+
+
+func _matches_shortcut(k: InputEventKey, sc: Dictionary) -> bool:
+	if sc.is_empty() or sc.key == KEY_NONE:
 		return false
-	if k.keycode != _trigger.key and k.physical_keycode != _trigger.key:
+	if k.keycode != sc.key and k.physical_keycode != sc.key:
 		return false
-	return k.ctrl_pressed == _trigger.ctrl and k.alt_pressed == _trigger.alt \
-		and k.shift_pressed == _trigger.shift and k.meta_pressed == _trigger.meta
+	return k.ctrl_pressed == sc.ctrl and k.alt_pressed == sc.alt \
+		and k.shift_pressed == sc.shift and k.meta_pressed == sc.meta
 
 
 # --- Editor tracking ----------------------------------------------------------
@@ -449,6 +471,10 @@ func _track_editor() -> void:
 func _detach_editor() -> void:
 	_debounce.stop()
 	_cancel_request()
+	if is_instance_valid(_inline):
+		if _inline.is_open():
+			_inline.close_box(false)
+		_inline.discard_preview()
 	if is_instance_valid(_editor):
 		if _editor.text_changed.is_connected(_on_text_changed):
 			_editor.text_changed.disconnect(_on_text_changed)
@@ -485,6 +511,24 @@ func get_ghost_text(ce: CodeEdit) -> String:
 	if ce != _editor:
 		return ""
 	return _suggestion
+
+
+## Called by the overlay: draws the inline-edit rewrite diff, if one is pending.
+func draw_edit_preview(ov: Control, ce: CodeEdit) -> bool:
+	if not is_instance_valid(_inline) or not _inline.has_preview_for(ce):
+		return false
+	_inline.draw_preview(ov, ce, get_ghost_colors())
+	return true
+
+
+## Called by inline_edit.gd: show generated code as a normal suggestion.
+func show_inline_suggestion(text: String, ms: int) -> void:
+	_cancel_request()
+	_debounce.stop()
+	if not is_instance_valid(_editor):
+		return
+	_set_anchor(text)
+	_set_status(Status.OK, "Inline edit ready (%.1fs): Tab to accept, Esc to discard" % (ms / 1000.0))
 
 
 ## Called by the overlay: whether Godot's autocomplete popup is showing.
@@ -525,6 +569,16 @@ func _on_gui_input(event: InputEvent) -> void:
 	var k := event as InputEventKey
 	if k == null or not k.pressed or not _cfg["general/enabled"]:
 		return
+	if _inline.handle_editor_key(k):
+		_editor.accept_event()
+		return
+	if _matches_shortcut(k, _inline_trigger):
+		_editor.accept_event()
+		_debounce.stop()
+		_cancel_request()
+		_dismiss()
+		_inline.open(_editor)
+		return
 	if _matches_trigger(k):
 		_editor.accept_event()
 		_debounce.stop()
@@ -562,6 +616,8 @@ func _on_gui_input(event: InputEvent) -> void:
 
 
 func _on_text_change() -> void:
+	if is_instance_valid(_inline):
+		_inline.on_text_changed()
 	if not _cfg["general/enabled"]:
 		return
 	if _suggestion != "" and _try_consume_typed():

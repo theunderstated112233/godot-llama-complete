@@ -24,6 +24,8 @@ func _draw() -> void:
 	var ce := get_parent() as CodeEdit
 	if ce == null:
 		return
+	if plugin.draw_edit_preview(self, ce):
+		return
 	var text: String = plugin.get_ghost_text(ce)
 	if text.is_empty():
 		return

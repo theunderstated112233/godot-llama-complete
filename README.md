@@ -37,6 +37,32 @@ llama-server -m qwen2.5-coder-7b-q8_0.gguf --port 8012 -ngl 99 -fa on \
   -ub 1024 -b 1024 --ctx-size 0 --cache-reuse 256
 ```
 
+## Inline edit (Ctrl+I)
+
+This works like Copilot's inline chat. Press `Ctrl+I` in the script editor, type what
+you want, and press `Enter`.
+
+- **No selection:** code is generated at the caret and shown as a normal suggestion.
+  `Tab` accepts it, `Esc` discards it.
+- **With a selection:** the selected lines are rewritten. You see a diff: the old lines
+  are tinted red and the new ones green. `Tab` (or `Ctrl+Enter`) applies it, `Esc`
+  discards it, and a single `Ctrl+Z` undoes an applied rewrite.
+- In the prompt, `↑`/`↓` recall earlier instructions, and `Esc` cancels (including a
+  request that's still running).
+
+There are two ways to generate (**Generate with** in the panel):
+
+- **FIM model (default):** your instruction is placed in the code as a comment, and the
+  same FIM model used for suggestions writes the code. This works well with base coder
+  models such as `--fim-qwen-*`.
+- **Chat model:** uses `/v1/chat/completions`. You need an instruct model (e.g.
+  Qwen2.5-Coder-7B-Instruct); base models tend to rewrite the whole file or invent
+  functions. In router mode, set **Chat model** to the instruct model and keep **Model**
+  on the FIM one.
+
+`Ctrl+I` is also Godot's *Auto Indent*. While the plugin is enabled, the plugin takes
+it. Change **Shortcut** under *Inline edit* if you want Auto Indent back on `Ctrl+I`.
+
 ## Router mode
 
 llama-server can run as a router that loads and unloads models on demand. You start it
@@ -62,6 +88,7 @@ selected model doesn't support infill.
 | --- | --- |
 | *(just type)* | A suggestion is requested after a short pause |
 | `Alt+\` | Request a suggestion now (configurable) |
+| `Ctrl+I` | Inline edit: generate or rewrite code from an instruction (configurable) |
 | `Tab` | Accept the whole suggestion |
 | `Shift+Tab` | Accept the next line |
 | `Ctrl+→` (`Option+→` on macOS) | Accept the next word |
@@ -76,7 +103,7 @@ the popup instead, turn off **Tab beats autocomplete** (`general/tab_accepts_ove
 
 The **Llama Complete** tab in the bottom panel shows:
 
-- **Enabled** and **Auto-trigger** toggles.
+- **Enabled**, **Auto-trigger** and **Tab beats autocomplete** toggles.
 - A status line: idle, requesting, the latency and token count of the last suggestion,
   or the last error.
 - **Test connection**: checks the server is reachable, shows which model it runs, and
@@ -111,6 +138,12 @@ panel always show the same values.
 | `generation/n_predict` | 128 | Max tokens per suggestion |
 | `generation/t_max_prompt_ms` / `t_max_predict_ms` | 500 / 1000 | llama.cpp time limits that keep suggestions fast |
 | `generation/temperature` | 0.1 | Only used by the `/v1/completions` backend |
+| `inline/shortcut` | `Ctrl+I` | Opens the inline edit prompt |
+| `inline/mode` | FIM model | FIM (instruction as comment) or Chat (`/v1/chat/completions`) |
+| `inline/chat_model` | | Model for Chat mode; empty = **Model** |
+| `inline/max_tokens` | 512 | Max tokens per inline edit |
+| `inline/temperature` | 0.2 | Chat mode and the `/v1/completions` backend |
+| `inline/timeout_s` | 120 | Inline edits can be long; a router may need to load the model |
 | `debug/log_requests` | off | Print each request, its timing and its result to the Output panel |
 
 FIM templates for other model families (`/v1/completions` backend):
